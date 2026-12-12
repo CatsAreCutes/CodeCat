@@ -37,6 +37,7 @@ header {
   align-items: center;
   padding: 0 24px;
   gap: 13px;
+  flex-shrink: 0;
 }
 
 .logo {
@@ -58,6 +59,7 @@ header {
   padding: 13px 22px;
   background: #151521;
   border-bottom: 1px solid #303040;
+  flex-shrink: 0;
 }
 
 .project-controls {
@@ -89,7 +91,7 @@ button {
   background: #35354c;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   filter: brightness(1.2);
 }
 
@@ -271,10 +273,6 @@ textarea:focus {
   color: #65d69b;
 }
 
-a {
-  color: #b59bff;
-}
-
 @media(max-width: 750px) {
   .review {
     display: none;
@@ -307,9 +305,7 @@ a {
   <div class="logo">CodeCat</div>
   <div class="subtitle">AI SOFTWARE DEVELOPER</div>
   <div style="flex:1"></div>
-  <div class="status" id="connectionStatus">
-    Connecting...
-  </div>
+  <div class="status" id="connectionStatus">Connecting...</div>
 </header>
 
 <div class="project-bar">
@@ -324,83 +320,66 @@ a {
     <button id="refreshRepos">Refresh</button>
   </div>
 
-  <div class="status" id="workingStatus">
-    Ready
-  </div>
+  <div class="status" id="workingStatus">Ready</div>
 
 </div>
 
 <div class="workspace">
 
-  <section class="chat">
+<section class="chat">
 
-    <div class="messages" id="messages">
+<div class="messages" id="messages">
 
-      <div class="message assistant">
-Hi! I'm CodeCat.
+<div class="message assistant">Hi! I'm CodeCat.
 
 I'm your personal AI coding agent.
 
 Choose a GitHub repository, then tell me what you want done.
 
-You can paste entire Claude prompts here. I'll inspect your project, work through your instructions, and prepare the changes for review.
-      </div>
+You can paste entire Claude prompts here. I'll inspect your project, work through your instructions, and prepare the changes for review.</div>
 
-    </div>
+</div>
 
-    <form class="composer" id="chatForm">
+<form class="composer" id="chatForm">
 
-      <div class="composer-inner">
+<div class="composer-inner">
 
-        <textarea
-          id="prompt"
-          placeholder="Tell CodeCat what you want it to do..."
-          required
-        ></textarea>
+<textarea
+  id="prompt"
+  placeholder="Tell CodeCat what you want it to do..."
+  required
+></textarea>
 
-        <button class="send" id="sendButton">
-          Send
-        </button>
+<button class="send" id="sendButton">Send</button>
 
-      </div>
+</div>
+</form>
 
-    </form>
+</section>
 
-  </section>
+<aside class="review">
 
-  <aside class="review">
+<div class="review-header">
+  <h3>Project changes</h3>
+  <p>Review what CodeCat wants to change.</p>
+</div>
 
-    <div class="review-header">
-      <h3>Project changes</h3>
-      <p>Review what CodeCat wants to change.</p>
-    </div>
+<div class="review-content" id="changes">
+  <div class="empty-review">
+    No changes yet.
+    <br><br>
+    When CodeCat prepares changes,
+    they'll appear here.
+  </div>
+</div>
 
-    <div class="review-content" id="changes">
+<div class="review-footer">
+  <button class="apply" id="applyButton" disabled>
+    Approve & Create Pull Request
+  </button>
+</div>
 
-      <div class="empty-review">
-        No changes yet.
-
-        <br><br>
-
-        When CodeCat prepares changes,
-        they'll appear here.
-      </div>
-
-    </div>
-
-    <div class="review-footer">
-
-      <button
-        class="apply"
-        id="applyButton"
-        disabled
-      >
-        Approve & Create Pull Request
-      </button>
-
-    </div>
-
-  </aside>
+</aside>
 
 </div>
 </div>
@@ -436,6 +415,21 @@ function setStatus(text) {
   statusBox.textContent = text;
 }
 
+function selectedRepository() {
+  const value = repoSelect.value;
+
+  if (!value) return null;
+
+  const parts = value.split("/");
+
+  if (parts.length !== 2) return null;
+
+  return {
+    owner: parts[0],
+    repo: parts[1]
+  };
+}
+
 async function api(url, data) {
   const response = await fetch(url, {
     method: data ? "POST" : "GET",
@@ -464,6 +458,8 @@ async function loadRepositories() {
 
     const result = await api("/api/repos");
 
+    const previousSelection = repoSelect.value;
+
     repoSelect.innerHTML = "";
 
     result.repos.forEach(repository => {
@@ -471,13 +467,18 @@ async function loadRepositories() {
 
       option.value = repository.name;
       option.textContent =
-        repository.name + (repository.private ? " (Private)" : "");
+        repository.name +
+        (repository.private ? " (Private)" : "");
 
       repoSelect.appendChild(option);
     });
 
     if (!result.repos.length) {
-      throw new Error("No accessible repositories were found.");
+      throw new Error("No repositories found.");
+    }
+
+    if (result.repos.some(r => r.name === previousSelection)) {
+      repoSelect.value = previousSelection;
     }
 
     connectionStatus.textContent = "GitHub connected";
@@ -500,6 +501,26 @@ document.getElementById("refreshRepos")
   .addEventListener("click", loadRepositories);
 
 // -----------------------------
+// CHANGE REPOSITORY
+// -----------------------------
+
+repoSelect.addEventListener("change", () => {
+  if (busy) return;
+
+  history = [];
+  taskId = crypto.randomUUID();
+
+  renderChanges([]);
+
+  setStatus("New project selected. Ready!");
+
+  addMessage(
+    "system",
+    "Repository changed. Started a fresh task."
+  );
+});
+
+// -----------------------------
 // CHAT
 // -----------------------------
 
@@ -509,25 +530,22 @@ chatForm.addEventListener("submit", async event => {
   if (busy) return;
 
   const text = promptBox.value.trim();
+  const project = selectedRepository();
 
   if (!text) return;
 
-  const selectedRepo = repoSelect.value;
-
-  if (!selectedRepo) {
-    addMessage(
-      "system",
-      "Please connect GitHub and choose a repository first."
-    );
+  if (!project) {
+    addMessage("system", "Choose a GitHub repository first.");
     return;
   }
 
-  const [owner, repo] = selectedRepo.split("/");
+  const { owner, repo } = project;
 
   busy = true;
 
   sendButton.disabled = true;
   promptBox.disabled = true;
+  repoSelect.disabled = true;
 
   addMessage("user", text);
 
@@ -580,14 +598,19 @@ chatForm.addEventListener("submit", async event => {
     );
 
     history.pop();
-    setStatus("Error");
+
+    // Keep the task ID. The server now separates tasks by repository.
+    setStatus("Request failed. You can retry.");
+
+  } finally {
+    busy = false;
+
+    sendButton.disabled = false;
+    promptBox.disabled = false;
+    repoSelect.disabled = false;
+
+    promptBox.focus();
   }
-
-  busy = false;
-
-  sendButton.disabled = false;
-  promptBox.disabled = false;
-  promptBox.focus();
 });
 
 // -----------------------------
@@ -603,9 +626,7 @@ function renderChanges(changes) {
     changesBox.innerHTML = `
       <div class="empty-review">
         No pending changes.
-
         <br><br>
-
         Tell CodeCat what you want changed.
       </div>
     `;
@@ -614,7 +635,6 @@ function renderChanges(changes) {
 
   changes.forEach(change => {
     const card = document.createElement("div");
-
     card.className = "change";
 
     const title = document.createElement("strong");
@@ -638,6 +658,13 @@ function renderChanges(changes) {
 applyButton.addEventListener("click", async () => {
   if (applyButton.disabled || busy) return;
 
+  const project = selectedRepository();
+
+  if (!project) {
+    addMessage("system", "Choose a repository first.");
+    return;
+  }
+
   const approved = confirm(
     "Approve these changes and create a GitHub pull request?"
   );
@@ -651,7 +678,9 @@ applyButton.addEventListener("click", async () => {
 
   try {
     const result = await api("/api/apply", {
-      taskId
+      taskId,
+      owner: project.owner,
+      repo: project.repo
     });
 
     addMessage(
@@ -671,15 +700,7 @@ applyButton.addEventListener("click", async () => {
     history = [];
     taskId = crypto.randomUUID();
 
-    changesBox.innerHTML = `
-      <div class="empty-review">
-        Changes successfully submitted!
-
-        <br><br>
-
-        Your GitHub pull request is ready for review.
-      </div>
-    `;
+    renderChanges([]);
 
     setStatus("Changes published!");
 
@@ -691,13 +712,14 @@ applyButton.addEventListener("click", async () => {
 
     applyButton.disabled = false;
     setStatus("Publishing failed");
-  }
 
-  busy = false;
+  } finally {
+    busy = false;
+  }
 });
 
 // -----------------------------
-// KEYBOARD
+// ENTER TO SEND
 // -----------------------------
 
 promptBox.addEventListener("keydown", event => {
@@ -710,6 +732,10 @@ promptBox.addEventListener("keydown", event => {
     chatForm.requestSubmit();
   }
 });
+
+// -----------------------------
+// START
+// -----------------------------
 
 loadRepositories();
 </script>
