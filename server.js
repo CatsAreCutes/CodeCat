@@ -17,10 +17,15 @@ const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
   : null;
 
+// Task memory exists while this server process is running.
 const pendingTasks = new Map();
 
+const MAX_MEMORY_MESSAGES = 12;
+const MAX_MESSAGE_LENGTH = 1800;
+const MAX_TOOL_ROUNDS = 7;
+
 // -----------------------------
-// TASK MANAGEMENT
+// TASK MANAGEMENT AND MEMORY
 // -----------------------------
 
 function taskKey(id, owner, repo) {
@@ -42,13 +47,83 @@ function getTask(id, owner, repo) {
     pendingTasks.set(key, {
       owner,
       repo,
+
       changes: new Map(),
       inspectedFiles: new Set(),
-      actions: []
+      actions: [],
+
+      // Conversation memory
+      messages: [],
+
+      // Original request and project context
+      originalRequest: "",
+      projectNotes: [],
+
+      createdAt: Date.now(),
+      lastUpdated: Date.now()
     });
   }
 
-  return pendingTasks.get(key);
+  const task = pendingTasks.get(key);
+
+  task.lastUpdated = Date.now();
+
+  return task;
+}
+
+function rememberMessage(task, role, content) {
+  if (!content || typeof content !== "string") {
+    return;
+  }
+
+  task.messages.push({
+    role,
+    content: content.slice(-MAX_MESSAGE_LENGTH)
+  });
+
+  task.messages = task.messages.slice(-MAX_MEMORY_MESSAGES);
+
+  task.lastUpdated = Date.now();
+}
+
+function buildTaskMemory(task) {
+  const changes = Array.from(task.changes.values());
+
+  const changeSummary = changes.length
+    ? changes.map(change =>
+        `${change.action.toUpperCase()}: ${change.path} — ${change.summary}`
+      ).join("\n")
+    : "No pending file changes.";
+
+  const inspected = Array.from(task.inspectedFiles);
+
+  return `
+CURRENT TASK MEMORY
+
+Repository: ${task.owner}/${task.repo}
+
+Original user request:
+${task.originalRequest || "Not recorded yet."}
+
+Files inspected:
+${inspected.length ? inspected.join(", ") : "None yet."}
+
+Pending changes:
+${changeSummary}
+
+Recent actions:
+${task.actions.slice(-12).join("\n") || "No actions yet."}
+
+Important project notes:
+${task.projectNotes.slice(-10).join("\n") || "None recorded."}
+
+IMPORTANT:
+This is an ongoing task.
+Do not forget the original request.
+Do not repeat completed work unnecessarily.
+Continue from the current progress.
+Do not claim unfinished work is complete.
+`;
 }
 
 // -----------------------------
@@ -164,7 +239,8 @@ const tools = [
     type: "function",
     function: {
       name: "list_files",
-      description: "List files in the selected GitHub repository.",
+      description:
+        "List files in the selected GitHub repository. Use this to understand the project structure before editing.",
       parameters: {
         type: "object",
         properties: {},
@@ -172,11 +248,13 @@ const tools = [
       }
     }
   },
+
   {
     type: "function",
     function: {
       name: "read_file",
-      description: "Read the beginning of a project file. For large files, use search_file to inspect specific sections.",
+      description:
+        "Read the beginning of a project file. For large files, use search_file to inspect specific sections.",
       parameters: {
         type: "object",
         properties: {
@@ -188,11 +266,13 @@ const tools = [
       }
     }
   },
+
   {
     type: "function",
     function: {
       name: "search_file",
-      description: "Search inside a project file and return matching lines with nearby context.",
+      description:
+        "Search inside a project file and return matching lines with nearby context.",
       parameters: {
         type: "object",
         properties: {
@@ -207,11 +287,13 @@ const tools = [
       }
     }
   },
+
   {
     type: "function",
     function: {
       name: "propose_file_patch",
-      description: "Edit an EXISTING file using small exact text replacements. Never send the entire file. Each find string must match exactly once. The backend applies the patches to the complete GitHub file.",
+      description:
+        "Edit an existing file using small exact text replacements. Each find string must match exactly once. The backend applies patches to the complete file, including earlier pending edits.",
       parameters: {
         type: "object",
         properties: {
@@ -242,11 +324,13 @@ const tools = [
       }
     }
   },
+
   {
     type: "function",
     function: {
       name: "propose_new_file",
-      description: "Create a new project file for user approval. Only use when the file does not already exist.",
+      description:
+        "Create a new project file for user approval. Only use when the file does not already exist.",
       parameters: {
         type: "object",
         properties: {
@@ -263,6 +347,24 @@ const tools = [
         required: ["path", "content", "summary"]
       }
     }
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "remember_project_note",
+      description:
+        "Save an important project fact, user requirement, coding constraint, or completed task detail in the current task memory.",
+      parameters: {
+        type: "object",
+        properties: {
+          note: {
+            type: "string"
+          }
+        },
+        required: ["note"]
+      }
+    }
   }
 ];
 
@@ -272,6 +374,26 @@ const tools = [
 
 async function executeTool(name, args, context) {
   const { owner, repo, task } = context;
+
+  if (name === "remember_project_note") {
+    if (
+      typeof args.note !== "string" ||
+      !args.note.trim() ||
+      args.note.length > 1000
+    ) {
+      throw new Error("Invalid project note.");
+    }
+
+    task.projectNotes.push(args.note.trim());
+    task.projectNotes = task.projectNotes.slice(-20);
+
+    task.actions.push("Saved an important project note.");
+
+    return {
+      success: true,
+      message: "Project note saved to task memory."
+    };
+  }
 
   const repository = await getRepository(owner, repo);
   const branch = repository.default_branch;
@@ -287,7 +409,7 @@ async function executeTool(name, args, context) {
 
       const files = tree.tree
         .filter(item => item.type === "blob")
-        .slice(0, 45)
+        .slice(0, 60)
         .map(item => item.path);
 
       task.actions.push("Inspected project structure.");
@@ -321,14 +443,15 @@ async function executeTool(name, args, context) {
       const content = decodeFile(file);
 
       task.inspectedFiles.add(filePath);
+
       task.actions.push(`Inspected ${filePath}.`);
 
       return {
         path: filePath,
-        content: content.slice(0, 2800),
+        content: content.slice(0, 3500),
         totalCharacters: content.length,
-        truncated: content.length > 2800,
-        message: content.length > 2800
+        truncated: content.length > 3500,
+        message: content.length > 3500
           ? "Only the beginning is shown. Use search_file to inspect specific sections."
           : "Complete file shown."
       };
@@ -362,16 +485,19 @@ async function executeTool(name, args, context) {
 
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].toLowerCase().includes(query)) {
-          const start = Math.max(0, i - 1);
-          const end = Math.min(lines.length, i + 2);
+          const start = Math.max(0, i - 2);
+          const end = Math.min(lines.length, i + 3);
 
           matches.push({
             line: i + 1,
-            context: lines.slice(start, end).join("\n").slice(0, 500)
+            context: lines
+              .slice(start, end)
+              .join("\n")
+              .slice(0, 700)
           });
         }
 
-        if (matches.length >= 6) break;
+        if (matches.length >= 8) break;
       }
 
       task.inspectedFiles.add(filePath);
@@ -405,14 +531,30 @@ async function executeTool(name, args, context) {
         throw new Error("Invalid patch operations.");
       }
 
-      const file = await getFile(
-        owner,
-        repo,
-        filePath,
-        branch
-      );
+      // IMPORTANT:
+      // Start with the previous pending edit if one exists.
+      // This prevents later edits from erasing earlier edits.
 
-      const original = decodeFile(file);
+      const previousChange = task.changes.get(filePath);
+
+      let original;
+      let expectedSha;
+
+      if (previousChange) {
+        original = previousChange.content;
+        expectedSha = previousChange.expectedSha;
+      } else {
+        const file = await getFile(
+          owner,
+          repo,
+          filePath,
+          branch
+        );
+
+        original = decodeFile(file);
+        expectedSha = file.sha;
+      }
+
       let updated = original;
 
       for (const operation of args.operations) {
@@ -461,7 +603,7 @@ async function executeTool(name, args, context) {
         action: "update",
         content: updated,
         summary: args.summary,
-        expectedSha: file.sha
+        expectedSha
       });
 
       task.actions.push(`Prepared patch for ${filePath}.`);
@@ -470,7 +612,9 @@ async function executeTool(name, args, context) {
         success: true,
         path: filePath,
         operations: args.operations.length,
-        message: "Patches applied to the full file. Ready for user review."
+        totalCharacters: updated.length,
+        message:
+          "Patches applied to the complete file. Previous pending edits were preserved. Ready for user review."
       };
     }
 
@@ -481,9 +625,17 @@ async function executeTool(name, args, context) {
 
       if (
         typeof args.content !== "string" ||
+        !args.content.length ||
         args.content.length > 12000
       ) {
         throw new Error("New file contents are missing or too large.");
+      }
+
+      if (
+        typeof args.summary !== "string" ||
+        !args.summary.trim()
+      ) {
+        throw new Error("A change summary is required.");
       }
 
       let existing = null;
@@ -534,37 +686,76 @@ async function executeTool(name, args, context) {
 const SYSTEM_PROMPT = `
 You are CodeCat, an autonomous AI software development assistant.
 
-The user may paste long prompts originally written for Claude.
+Your job is to ACTUALLY WORK ON THE USER'S CODE.
 
+The user may paste long prompts originally written for Claude.
 Understand the complete request and work through it.
 
 You have tools to inspect and edit GitHub repositories.
 
-IMPORTANT:
+==============================
+MEMORY AND CONTINUITY
+==============================
+
+1. Read the supplied task memory carefully.
+2. Remember the original user request.
+3. Remember important requirements and constraints.
+4. Remember which files have already been inspected.
+5. Remember which changes have already been prepared.
+6. Do not ask the user to repeat information already available.
+7. Do not restart a task unnecessarily.
+8. Continue unfinished work from previous messages.
+9. Use remember_project_note for important project facts.
+10. Never claim to remember information that is not in your context.
+
+==============================
+CODING RULES
+==============================
 
 1. Inspect the project before editing.
 2. Use list_files to understand the project structure.
 3. Use search_file to find relevant sections in large files.
 4. Use read_file when you need a quick overview.
 5. NEVER send an entire existing file through a tool call.
-6. NEVER rewrite a large JavaScript file unnecessarily.
+6. NEVER rewrite a large file unnecessarily.
 7. Use propose_file_patch for existing files.
 8. Use propose_new_file only for new files.
 9. Keep patches small and precise.
-10. Preserve all existing features.
+10. Preserve existing features and functionality.
 11. If a patch fails, inspect the file again.
-12. You can prepare multiple file changes.
-13. Explain what you changed.
-14. Do not claim tests were run unless they actually were.
-15. Never expose secrets.
+12. You may prepare multiple file changes.
+13. Multiple edits to the same file must build on previous pending edits.
+14. Do not invent filenames, functions, or project architecture.
+15. Do not assume a feature already exists without inspecting it.
 
-For large tasks, work in several small steps rather than trying to
-generate an entire project in one response.
+==============================
+ACTUALLY COMPLETE THE TASK
+==============================
 
-For requests containing mixed features, complete the parts you can
-help with rather than rejecting the entire project.
+1. Do not just describe what you plan to do.
+2. Use your tools to make actual code changes.
+3. For large requests, work through the requested features in manageable steps.
+4. Do not stop after inspecting the repository if edits are needed.
+5. If one patch fails, try another precise approach.
+6. If you cannot complete something, explain exactly what is blocking it.
+7. Do not claim a feature was implemented unless a change was prepared.
+8. Do not claim tests were run unless they actually were.
+9. Explain which files changed and what remains unfinished.
+
+==============================
+USER EXPERIENCE
+==============================
+
+1. Be clear and direct.
+2. Do not repeatedly ask questions already answered.
+3. Do not make the user repeat the original prompt.
+4. Do not replace the entire design when the user requests a small fix.
+5. Preserve the user's existing style and project decisions.
+6. Never expose API keys, tokens, passwords, or secrets.
 
 Changes must be approved by the user before publishing.
+
+The user expects actual implementation, not a description of a proposed implementation.
 `;
 
 // -----------------------------
@@ -601,25 +792,38 @@ app.post("/api/chat", async (req, res) => {
 
     const task = getTask(taskId, owner, repo);
 
-    const safeHistory = Array.isArray(history)
-      ? history
-          .filter(m =>
-            ["user", "assistant"].includes(m.role) &&
-            typeof m.content === "string"
-          )
-          .slice(-2)
-          .map(m => ({
-            role: m.role,
-            content: m.content.slice(-650)
-          }))
-      : [];
+    // Save the original request once.
+    if (!task.originalRequest) {
+      task.originalRequest = message.slice(0, 5000);
+    }
+
+    // Import older browser history only if this task has no memory.
+    if (
+      task.messages.length === 0 &&
+      Array.isArray(history)
+    ) {
+      task.messages = history
+        .filter(m =>
+          ["user", "assistant"].includes(m.role) &&
+          typeof m.content === "string"
+        )
+        .slice(-MAX_MEMORY_MESSAGES)
+        .map(m => ({
+          role: m.role,
+          content: m.content.slice(-MAX_MESSAGE_LENGTH)
+        }));
+    }
 
     const conversation = [
       {
         role: "system",
         content: SYSTEM_PROMPT
       },
-      ...safeHistory,
+      {
+        role: "system",
+        content: buildTaskMemory(task)
+      },
+      ...task.messages,
       {
         role: "user",
         content: message
@@ -628,8 +832,9 @@ app.post("/api/chat", async (req, res) => {
 
     let response;
     let iterations = 0;
+    let toolsUsed = 0;
 
-    while (iterations < 4) {
+    while (iterations < MAX_TOOL_ROUNDS) {
       iterations++;
 
       response = await groq.chat.completions.create({
@@ -638,7 +843,7 @@ app.post("/api/chat", async (req, res) => {
         tools,
         tool_choice: "auto",
         parallel_tool_calls: false,
-        max_completion_tokens: 1200,
+        max_completion_tokens: 1400,
         temperature: 0.2,
         reasoning_effort: "low"
       });
@@ -656,6 +861,8 @@ app.post("/api/chat", async (req, res) => {
       conversation.push(assistantMessage);
 
       for (const call of assistantMessage.tool_calls) {
+        toolsUsed++;
+
         let result;
 
         try {
@@ -686,6 +893,15 @@ app.post("/api/chat", async (req, res) => {
 
     const finalMessage = response?.choices?.[0]?.message;
 
+    const reply = finalMessage?.content ||
+      (task.changes.size
+        ? "I've prepared changes for review. Some work may remain, so you can ask me to continue."
+        : "I've completed this pass. Tell me what you'd like me to work on next.");
+
+    // Save the conversation to server-side task memory.
+    rememberMessage(task, "user", message);
+    rememberMessage(task, "assistant", reply);
+
     const changes = Array.from(task.changes.values()).map(change => ({
       path: change.path,
       action: change.action,
@@ -694,13 +910,21 @@ app.post("/api/chat", async (req, res) => {
 
     res.json({
       success: true,
-      reply: finalMessage?.content ||
-        (changes.length
-          ? "I've prepared changes for review. I can continue with the remaining work in your next message."
-          : "I've finished this pass. Send another instruction to continue."),
+      reply,
       taskId,
-      actions: task.actions,
-      changes
+      actions: task.actions.slice(-20),
+      changes,
+      memory: {
+        messagesRemembered: task.messages.length,
+        originalRequestSaved: Boolean(task.originalRequest),
+        projectNotes: task.projectNotes.length
+      },
+      work: {
+        toolRounds: iterations,
+        toolsUsed,
+        reachedRoundLimit: iterations >= MAX_TOOL_ROUNDS &&
+          Boolean(finalMessage?.tool_calls?.length)
+      }
     });
 
   } catch (error) {
@@ -717,9 +941,9 @@ app.post("/api/chat", async (req, res) => {
     res.status(rateLimited ? 429 : error.status || 500).json({
       success: false,
       error: rateLimited
-        ? "Groq's token limit was reached. CodeCat uses smaller edits now, but this request still needs a smaller step."
+        ? "Groq's token limit was reached. Try splitting the task into smaller steps."
         : malformedToolCall
-          ? "Groq returned an incomplete edit instruction. CodeCat now uses small patches instead of entire files. Please retry."
+          ? "Groq returned an incomplete edit instruction. Please retry the request."
           : detail
     });
   }
@@ -761,6 +985,14 @@ app.post("/api/apply", async (req, res) => {
     const { taskId, owner, repo } = req.body;
 
     validateRepo(owner, repo);
+
+    if (
+      typeof taskId !== "string" ||
+      taskId.length < 10 ||
+      taskId.length > 100
+    ) {
+      throw new Error("Invalid task ID.");
+    }
 
     const key = taskKey(taskId, owner, repo);
     const task = pendingTasks.get(key);
@@ -924,4 +1156,5 @@ app.listen(PORT, () => {
   console.log("Model:", MODEL);
   console.log("Groq configured:", Boolean(process.env.GROQ_API_KEY));
   console.log("GitHub configured:", Boolean(process.env.GITHUB_TOKEN));
+  console.log("Task memory enabled.");
 });
