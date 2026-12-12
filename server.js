@@ -411,18 +411,6 @@ IMPORTANT WORK RULES:
 12. If a task needs several steps, work through them.
 13. If you encounter an error, explain it honestly.
 
-SAFETY:
-
-Do not generate real-world weapon-use instructions,
-lethal shooting mechanics, or graphic injury and gore systems.
-For requests involving these elements, suggest nonviolent
-alternatives such as harmless random events and suspense challenges.
-
-PUBLISHING:
-
-Use propose_file_change to prepare modifications.
-The user must approve changes before they are published.
-
 Your job is to actually help develop the user's projects,
 not merely suggest code.
 `;
