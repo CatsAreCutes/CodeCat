@@ -9,7 +9,7 @@ const PORT = process.env.PORT || 10000;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const MODEL = "openai/gpt-oss-120b";
@@ -18,7 +18,12 @@ const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
   : null;
 
+// Each repository gets its own task.
 const pendingTasks = new Map();
+
+function taskKey(taskId, owner, repo) {
+  return `${owner}/${repo}:${taskId}`;
+}
 
 // -----------------------------
 // GITHUB
@@ -26,7 +31,7 @@ const pendingTasks = new Map();
 
 async function githubRequest(endpoint, options = {}) {
   if (!process.env.GITHUB_TOKEN) {
-    throw new Error("GitHub is not connected.");
+    throw new Error("GITHUB_TOKEN is missing.");
   }
 
   const response = await fetch(
@@ -92,7 +97,7 @@ function validatePath(filePath) {
     lower.includes("/.git/") ||
     lower.startsWith(".github/workflows/")
   ) {
-    throw new Error("CodeCat cannot modify this protected file.");
+    throw new Error("Protected file.");
   }
 
   return filePath;
@@ -103,13 +108,13 @@ async function getRepository(owner, repo) {
 }
 
 async function getFile(owner, repo, filePath, branch) {
-  const encodedPath = filePath
+  const encoded = filePath
     .split("/")
     .map(encodeURIComponent)
     .join("/");
 
   return githubRequest(
-    `/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`
+    `/repos/${owner}/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`
   );
 }
 
@@ -126,27 +131,19 @@ function getTask(taskId, owner, repo) {
     throw new Error("Invalid task ID.");
   }
 
-  let task = pendingTasks.get(taskId);
+  const key = taskKey(taskId, owner, repo);
 
-  if (!task) {
-    task = {
+  if (!pendingTasks.has(key)) {
+    pendingTasks.set(key, {
       owner,
       repo,
       changes: new Map(),
       readFiles: new Set(),
       actions: []
-    };
-
-    pendingTasks.set(taskId, task);
+    });
   }
 
-  if (task.owner !== owner || task.repo !== repo) {
-    throw new Error(
-      "This task belongs to a different repository. Start a new task."
-    );
-  }
-
-  return task;
+  return pendingTasks.get(key);
 }
 
 // -----------------------------
@@ -154,18 +151,6 @@ function getTask(taskId, owner, repo) {
 // -----------------------------
 
 const tools = [
-  {
-    type: "function",
-    function: {
-      name: "list_repositories",
-      description: "List the user's accessible GitHub repositories.",
-      parameters: {
-        type: "object",
-        properties: {},
-        required: []
-      }
-    }
-  },
   {
     type: "function",
     function: {
@@ -182,7 +167,7 @@ const tools = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a repository file before modifying it.",
+      description: "Read an existing project file before editing it.",
       parameters: {
         type: "object",
         properties: {
@@ -198,7 +183,7 @@ const tools = [
     type: "function",
     function: {
       name: "propose_file_change",
-      description: "Prepare a complete file creation or update for user approval. Never publish it directly.",
+      description: "Prepare a complete file creation or update for user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -236,38 +221,19 @@ async function executeTool(name, args, context) {
 
   switch (name) {
 
-    case "list_repositories": {
-      const repos = await githubRequest(
-        "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member"
-      );
-
-      return repos.map(r => ({
-        name: r.full_name,
-        private: r.private,
-        default_branch: r.default_branch
-      }));
-    }
-
     case "list_files": {
       const repository = await getRepository(owner, repo);
 
-      // Always use the default branch.
-      // No optional branch argument means no branch:null error.
-      const branch = repository.default_branch;
-
       const tree = await githubRequest(
-        `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`
+        `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(repository.default_branch)}?recursive=1`
       );
 
       const files = tree.tree
         .filter(item => item.type === "blob")
-        .slice(0, 250)
-        .map(item => ({
-          path: item.path,
-          size: item.size
-        }));
+        .slice(0, 60)
+        .map(item => item.path);
 
-      task.actions.push(`Inspected ${files.length} files.`);
+      task.actions.push("Inspected project files.");
 
       return {
         files,
@@ -288,11 +254,13 @@ async function executeTool(name, args, context) {
       );
 
       if (file.type !== "file") {
-        throw new Error("That is not a regular file.");
+        throw new Error("Not a regular file.");
       }
 
-      if (file.size > 200000) {
-        throw new Error("File is too large to read.");
+      if (file.size > 100000) {
+        throw new Error(
+          "This file is too large to safely read in one operation."
+        );
       }
 
       const content = Buffer.from(
@@ -300,14 +268,22 @@ async function executeTool(name, args, context) {
         "base64"
       ).toString("utf8");
 
-      task.readFiles.add(filePath);
+      const truncated = content.length > 8000;
+
+      if (!truncated) {
+        task.readFiles.add(filePath);
+      }
+
       task.actions.push(`Read ${filePath}.`);
 
       return {
         path: filePath,
-        content: content.slice(0, 50000),
+        content: content.slice(0, 8000),
         sha: file.sha,
-        truncated: content.length > 50000
+        truncated,
+        message: truncated
+          ? "File was truncated. Do not overwrite it using incomplete contents."
+          : "Complete file contents provided."
       };
     }
 
@@ -322,7 +298,7 @@ async function executeTool(name, args, context) {
       }
 
       if (!["create", "update"].includes(args.action)) {
-        throw new Error("Invalid action.");
+        throw new Error("Invalid change type.");
       }
 
       const repository = await getRepository(owner, repo);
@@ -337,9 +313,7 @@ async function executeTool(name, args, context) {
           repository.default_branch
         );
       } catch (error) {
-        if (error.status !== 404) {
-          throw error;
-        }
+        if (error.status !== 404) throw error;
       }
 
       if (args.action === "create" && existing) {
@@ -353,7 +327,7 @@ async function executeTool(name, args, context) {
 
         if (!task.readFiles.has(filePath)) {
           throw new Error(
-            "Read the existing file before proposing an update."
+            "Read the complete existing file before updating it."
           );
         }
       }
@@ -366,13 +340,11 @@ async function executeTool(name, args, context) {
         expectedSha: existing?.sha || null
       });
 
-      task.actions.push(
-        `Prepared ${args.action}: ${filePath}`
-      );
+      task.actions.push(`Prepared ${args.action}: ${filePath}`);
 
       return {
         success: true,
-        message: "Change prepared for review. Not published yet."
+        message: "Change prepared for user approval. Not published."
       };
     }
 
@@ -382,37 +354,31 @@ async function executeTool(name, args, context) {
 }
 
 // -----------------------------
-// CODECAT PERSONALITY
+// CODECAT
 // -----------------------------
 
 const SYSTEM_PROMPT = `
-You are CodeCat, an autonomous AI software development assistant.
+You are CodeCat, an AI software development agent.
 
-The user may paste long prompts originally written for Claude or other AI assistants.
+Understand normal instructions and long prompts from other AI assistants.
 
-Understand their normal instructions and work through the complete request.
+Inspect the repository before editing.
 
-You have tools that allow you to inspect GitHub repositories,
-read files, and prepare changes.
+Use list_files to understand its structure.
+Read complete relevant files before updating them.
+Preserve existing features.
+Never replace the entire project unnecessarily.
 
-IMPORTANT WORK RULES:
+Work through multi-step requests.
+Prepare multiple file changes when needed.
+Explain what you changed.
+Never claim to have tested something unless you actually did.
 
-1. Always inspect the existing project before editing.
-2. Use list_files to understand its structure.
-3. Read relevant files before modifying them.
-4. Preserve existing features.
-5. Never replace an entire project unnecessarily.
-6. Make focused changes.
-7. You may prepare multiple file changes.
-8. Explain what you changed.
-9. Do not claim that changes were published when they weren't.
-10. Never pretend you ran tests you did not run.
-11. Never expose API keys or secrets.
-12. If a task needs several steps, work through them.
-13. If you encounter an error, explain it honestly.
+Use propose_file_change for changes.
+The user must approve changes before publishing.
 
-Your job is to actually help develop the user's projects,
-not merely suggest code.
+For mixed requests, work on the parts you can help with rather than
+rejecting the entire project.
 `;
 
 // -----------------------------
@@ -442,26 +408,35 @@ app.post("/api/chat", async (req, res) => {
     if (
       typeof message !== "string" ||
       !message.trim() ||
-      message.length > 50000
+      message.length > 12000
     ) {
-      throw new Error("Invalid message.");
+      throw new Error(
+        "Message is empty or too large. Please shorten it."
+      );
     }
 
     const task = getTask(taskId, owner, repo);
+
+    // Keep conversation history small.
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter(m =>
+            ["user", "assistant"].includes(m.role) &&
+            typeof m.content === "string"
+          )
+          .slice(-4)
+          .map(m => ({
+            role: m.role,
+            content: m.content.slice(-1200)
+          }))
+      : [];
 
     const conversation = [
       {
         role: "system",
         content: SYSTEM_PROMPT
       },
-
-      ...history
-        .filter(m =>
-          ["user", "assistant"].includes(m.role) &&
-          typeof m.content === "string"
-        )
-        .slice(-16),
-
+      ...safeHistory,
       {
         role: "user",
         content: message
@@ -471,7 +446,7 @@ app.post("/api/chat", async (req, res) => {
     let response;
     let iterations = 0;
 
-    while (iterations < 10) {
+    while (iterations < 5) {
       iterations++;
 
       response = await groq.chat.completions.create({
@@ -480,9 +455,9 @@ app.post("/api/chat", async (req, res) => {
         tools,
         tool_choice: "auto",
         parallel_tool_calls: false,
-        max_completion_tokens: 4096,
+        max_completion_tokens: 900,
         temperature: 0.2,
-        reasoning_effort: "medium"
+        reasoning_effort: "low"
       });
 
       const assistantMessage = response.choices?.[0]?.message;
@@ -513,7 +488,7 @@ app.post("/api/chat", async (req, res) => {
 
         } catch (error) {
           result = {
-            error: error.message || "Tool failed."
+            error: error.message
           };
         }
 
@@ -528,29 +503,34 @@ app.post("/api/chat", async (req, res) => {
 
     const finalMessage = response?.choices?.[0]?.message;
 
-    const changes = Array.from(task.changes.values());
-
     res.json({
       success: true,
-      taskId,
       reply: finalMessage?.content ||
-        "I've reached my current action limit. Send me another message to continue.",
+        "I've reached my current action limit. Send another message to continue.",
+      taskId,
       actions: task.actions,
-      changes
+      changes: Array.from(task.changes.values())
     });
 
   } catch (error) {
     console.error("CodeCat error:", error);
 
-    res.status(error.status || 500).json({
+    const detail = error.message || "Unknown error";
+
+    const rateLimited =
+      /rate_limit_exceeded|tokens per minute|request too large/i.test(detail);
+
+    res.status(rateLimited ? 429 : error.status || 500).json({
       success: false,
-      error: error.message || "Something went wrong."
+      error: rateLimited
+        ? "Groq's current token limit was reached. CodeCat has reduced its request size. Please try again."
+        : detail
     });
   }
 });
 
 // -----------------------------
-// REPOSITORIES API
+// REPOSITORIES
 // -----------------------------
 
 app.get("/api/repos", async (req, res) => {
@@ -582,20 +562,21 @@ app.get("/api/repos", async (req, res) => {
 
 app.post("/api/apply", async (req, res) => {
   try {
-    const { taskId } = req.body;
+    const { taskId, owner, repo } = req.body;
 
-    const task = pendingTasks.get(taskId);
+    validateRepo(owner, repo);
+
+    const key = taskKey(taskId, owner, repo);
+    const task = pendingTasks.get(key);
 
     if (!task || task.changes.size === 0) {
       throw new Error("No pending changes found.");
     }
 
-    const { owner, repo } = task;
-
     const repository = await getRepository(owner, repo);
     const defaultBranch = repository.default_branch;
 
-    // Check that files haven't changed since inspection.
+    // Check original files have not changed.
 
     for (const change of task.changes.values()) {
       let current = null;
@@ -608,23 +589,18 @@ app.post("/api/apply", async (req, res) => {
           defaultBranch
         );
       } catch (error) {
-        if (error.status !== 404) {
-          throw error;
-        }
+        if (error.status !== 404) throw error;
       }
 
-      if (
-        change.expectedSha &&
-        current?.sha !== change.expectedSha
-      ) {
+      if (change.expectedSha && current?.sha !== change.expectedSha) {
         throw new Error(
-          `${change.path} changed on GitHub. Ask CodeCat to inspect it again.`
+          `${change.path} changed on GitHub. Inspect it again.`
         );
       }
 
       if (!change.expectedSha && current) {
         throw new Error(
-          `${change.path} already exists. Ask CodeCat to inspect it again.`
+          `${change.path} already exists. Inspect it again.`
         );
       }
     }
@@ -638,8 +614,6 @@ app.post("/api/apply", async (req, res) => {
     const baseCommit = await githubRequest(
       `/repos/${owner}/${repo}/git/commits/${baseSha}`
     );
-
-    // Create a new branch instead of editing the main branch.
 
     const branch =
       `codecat/${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
@@ -693,7 +667,7 @@ app.post("/api/apply", async (req, res) => {
       {
         method: "POST",
         body: JSON.stringify({
-          message: "CodeCat: approved project changes",
+          message: "CodeCat: approved changes",
           tree: tree.sha,
           parents: [baseSha]
         })
@@ -723,11 +697,11 @@ app.post("/api/apply", async (req, res) => {
       }
     );
 
-    pendingTasks.delete(taskId);
+    pendingTasks.delete(key);
 
     res.json({
       success: true,
-      message: "Changes successfully published for review!",
+      message: "Changes published for review!",
       branch,
       pullRequest: pullRequest.html_url
     });
@@ -737,7 +711,7 @@ app.post("/api/apply", async (req, res) => {
 
     res.status(error.status || 500).json({
       success: false,
-      error: error.message || "Could not publish changes."
+      error: error.message
     });
   }
 });
