@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 app.use(express.json({ limit: "1mb" }));
@@ -18,11 +17,38 @@ const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
   : null;
 
-// Each repository gets its own task.
 const pendingTasks = new Map();
 
-function taskKey(taskId, owner, repo) {
-  return `${owner}/${repo}:${taskId}`;
+// -----------------------------
+// TASK MANAGEMENT
+// -----------------------------
+
+function taskKey(id, owner, repo) {
+  return `${owner.toLowerCase()}/${repo.toLowerCase()}:${id}`;
+}
+
+function getTask(id, owner, repo) {
+  if (
+    typeof id !== "string" ||
+    id.length < 10 ||
+    id.length > 100
+  ) {
+    throw new Error("Invalid task ID.");
+  }
+
+  const key = taskKey(id, owner, repo);
+
+  if (!pendingTasks.has(key)) {
+    pendingTasks.set(key, {
+      owner,
+      repo,
+      changes: new Map(),
+      inspectedFiles: new Set(),
+      actions: []
+    });
+  }
+
+  return pendingTasks.get(key);
 }
 
 // -----------------------------
@@ -69,7 +95,7 @@ function validateRepo(owner, repo) {
     !/^[A-Za-z0-9_.-]+$/.test(owner) ||
     !/^[A-Za-z0-9_.-]+$/.test(repo)
   ) {
-    throw new Error("Invalid repository.");
+    throw new Error("Invalid GitHub repository.");
   }
 }
 
@@ -97,7 +123,7 @@ function validatePath(filePath) {
     lower.includes("/.git/") ||
     lower.startsWith(".github/workflows/")
   ) {
-    throw new Error("Protected file.");
+    throw new Error("CodeCat cannot modify this protected file.");
   }
 
   return filePath;
@@ -118,32 +144,15 @@ async function getFile(owner, repo, filePath, branch) {
   );
 }
 
-// -----------------------------
-// TASK MANAGEMENT
-// -----------------------------
-
-function getTask(taskId, owner, repo) {
-  if (
-    typeof taskId !== "string" ||
-    taskId.length < 10 ||
-    taskId.length > 100
-  ) {
-    throw new Error("Invalid task ID.");
+function decodeFile(file) {
+  if (!file.content || file.encoding !== "base64") {
+    throw new Error("GitHub did not return readable file contents.");
   }
 
-  const key = taskKey(taskId, owner, repo);
-
-  if (!pendingTasks.has(key)) {
-    pendingTasks.set(key, {
-      owner,
-      repo,
-      changes: new Map(),
-      readFiles: new Set(),
-      actions: []
-    });
-  }
-
-  return pendingTasks.get(key);
+  return Buffer.from(
+    file.content.replace(/\s/g, ""),
+    "base64"
+  ).toString("utf8");
 }
 
 // -----------------------------
@@ -155,7 +164,7 @@ const tools = [
     type: "function",
     function: {
       name: "list_files",
-      description: "Inspect files in the selected repository.",
+      description: "List files in the selected GitHub repository.",
       parameters: {
         type: "object",
         properties: {},
@@ -167,7 +176,7 @@ const tools = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read an existing project file before editing it.",
+      description: "Read the beginning of a project file. For large files, use search_file to inspect specific sections.",
       parameters: {
         type: "object",
         properties: {
@@ -182,17 +191,67 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "propose_file_change",
-      description: "Prepare a complete file creation or update for user approval.",
+      name: "search_file",
+      description: "Search inside a project file and return matching lines with nearby context.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string"
           },
-          action: {
-            type: "string",
-            enum: ["create", "update"]
+          query: {
+            type: "string"
+          }
+        },
+        required: ["path", "query"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "propose_file_patch",
+      description: "Edit an EXISTING file using small exact text replacements. Never send the entire file. Each find string must match exactly once. The backend applies the patches to the complete GitHub file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string"
+          },
+          summary: {
+            type: "string"
+          },
+          operations: {
+            type: "array",
+            maxItems: 6,
+            items: {
+              type: "object",
+              properties: {
+                find: {
+                  type: "string"
+                },
+                replace: {
+                  type: "string"
+                }
+              },
+              required: ["find", "replace"]
+            }
+          }
+        },
+        required: ["path", "summary", "operations"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "propose_new_file",
+      description: "Create a new project file for user approval. Only use when the file does not already exist.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string"
           },
           content: {
             type: "string"
@@ -201,12 +260,7 @@ const tools = [
             type: "string"
           }
         },
-        required: [
-          "path",
-          "action",
-          "content",
-          "summary"
-        ]
+        required: ["path", "content", "summary"]
       }
     }
   }
@@ -219,21 +273,24 @@ const tools = [
 async function executeTool(name, args, context) {
   const { owner, repo, task } = context;
 
+  const repository = await getRepository(owner, repo);
+  const branch = repository.default_branch;
+
   switch (name) {
 
-    case "list_files": {
-      const repository = await getRepository(owner, repo);
+    // LIST FILES
 
+    case "list_files": {
       const tree = await githubRequest(
-        `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(repository.default_branch)}?recursive=1`
+        `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`
       );
 
       const files = tree.tree
         .filter(item => item.type === "blob")
-        .slice(0, 60)
+        .slice(0, 45)
         .map(item => item.path);
 
-      task.actions.push("Inspected project files.");
+      task.actions.push("Inspected project structure.");
 
       return {
         files,
@@ -241,67 +298,193 @@ async function executeTool(name, args, context) {
       };
     }
 
+    // READ FILE
+
     case "read_file": {
       const filePath = validatePath(args.path);
-
-      const repository = await getRepository(owner, repo);
 
       const file = await getFile(
         owner,
         repo,
         filePath,
-        repository.default_branch
+        branch
       );
 
       if (file.type !== "file") {
         throw new Error("Not a regular file.");
       }
 
-      if (file.size > 100000) {
-        throw new Error(
-          "This file is too large to safely read in one operation."
-        );
+      if (file.size > 1000000) {
+        throw new Error("File is too large to read.");
       }
 
-      const content = Buffer.from(
-        file.content.replace(/\s/g, ""),
-        "base64"
-      ).toString("utf8");
+      const content = decodeFile(file);
 
-      const truncated = content.length > 8000;
-
-      if (!truncated) {
-        task.readFiles.add(filePath);
-      }
-
-      task.actions.push(`Read ${filePath}.`);
+      task.inspectedFiles.add(filePath);
+      task.actions.push(`Inspected ${filePath}.`);
 
       return {
         path: filePath,
-        content: content.slice(0, 8000),
-        sha: file.sha,
-        truncated,
-        message: truncated
-          ? "File was truncated. Do not overwrite it using incomplete contents."
-          : "Complete file contents provided."
+        content: content.slice(0, 2800),
+        totalCharacters: content.length,
+        truncated: content.length > 2800,
+        message: content.length > 2800
+          ? "Only the beginning is shown. Use search_file to inspect specific sections."
+          : "Complete file shown."
       };
     }
 
-    case "propose_file_change": {
+    // SEARCH FILE
+
+    case "search_file": {
+      const filePath = validatePath(args.path);
+
+      if (
+        typeof args.query !== "string" ||
+        args.query.length < 2 ||
+        args.query.length > 150
+      ) {
+        throw new Error("Invalid search query.");
+      }
+
+      const file = await getFile(
+        owner,
+        repo,
+        filePath,
+        branch
+      );
+
+      const content = decodeFile(file);
+      const lines = content.split("\n");
+      const query = args.query.toLowerCase();
+
+      const matches = [];
+
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(query)) {
+          const start = Math.max(0, i - 1);
+          const end = Math.min(lines.length, i + 2);
+
+          matches.push({
+            line: i + 1,
+            context: lines.slice(start, end).join("\n").slice(0, 500)
+          });
+        }
+
+        if (matches.length >= 6) break;
+      }
+
+      task.inspectedFiles.add(filePath);
+
+      return {
+        path: filePath,
+        matches,
+        totalLines: lines.length,
+        message: matches.length
+          ? "Search completed. Use these exact code snippets when preparing a patch."
+          : "No matching lines found."
+      };
+    }
+
+    // PATCH EXISTING FILE
+
+    case "propose_file_patch": {
+      const filePath = validatePath(args.path);
+
+      if (!task.inspectedFiles.has(filePath)) {
+        throw new Error(
+          "Inspect this file with read_file or search_file before editing."
+        );
+      }
+
+      if (
+        !Array.isArray(args.operations) ||
+        args.operations.length < 1 ||
+        args.operations.length > 6
+      ) {
+        throw new Error("Invalid patch operations.");
+      }
+
+      const file = await getFile(
+        owner,
+        repo,
+        filePath,
+        branch
+      );
+
+      const original = decodeFile(file);
+      let updated = original;
+
+      for (const operation of args.operations) {
+        if (
+          typeof operation.find !== "string" ||
+          typeof operation.replace !== "string" ||
+          !operation.find.length
+        ) {
+          throw new Error("Invalid patch operation.");
+        }
+
+        if (
+          operation.find.length > 4000 ||
+          operation.replace.length > 8000
+        ) {
+          throw new Error("Patch operation is too large.");
+        }
+
+        const first = updated.indexOf(operation.find);
+        const last = updated.lastIndexOf(operation.find);
+
+        if (first === -1) {
+          throw new Error(
+            "Could not find the exact code section. Inspect the file again."
+          );
+        }
+
+        if (first !== last) {
+          throw new Error(
+            "The code section appears more than once. Use a more specific search snippet."
+          );
+        }
+
+        updated =
+          updated.slice(0, first) +
+          operation.replace +
+          updated.slice(first + operation.find.length);
+      }
+
+      if (updated.length > 1000000) {
+        throw new Error("Updated file is too large.");
+      }
+
+      task.changes.set(filePath, {
+        path: filePath,
+        action: "update",
+        content: updated,
+        summary: args.summary,
+        expectedSha: file.sha
+      });
+
+      task.actions.push(`Prepared patch for ${filePath}.`);
+
+      return {
+        success: true,
+        path: filePath,
+        operations: args.operations.length,
+        message: "Patches applied to the full file. Ready for user review."
+      };
+    }
+
+    // CREATE NEW FILE
+
+    case "propose_new_file": {
       const filePath = validatePath(args.path);
 
       if (
         typeof args.content !== "string" ||
-        args.content.length > 180000
+        args.content.length > 12000
       ) {
-        throw new Error("Invalid or oversized file contents.");
+        throw new Error("New file contents are missing or too large.");
       }
-
-      if (!["create", "update"].includes(args.action)) {
-        throw new Error("Invalid change type.");
-      }
-
-      const repository = await getRepository(owner, repo);
 
       let existing = null;
 
@@ -310,41 +493,32 @@ async function executeTool(name, args, context) {
           owner,
           repo,
           filePath,
-          repository.default_branch
+          branch
         );
       } catch (error) {
         if (error.status !== 404) throw error;
       }
 
-      if (args.action === "create" && existing) {
-        throw new Error("File already exists. Use update instead.");
-      }
-
-      if (args.action === "update") {
-        if (!existing) {
-          throw new Error("File does not exist. Use create instead.");
-        }
-
-        if (!task.readFiles.has(filePath)) {
-          throw new Error(
-            "Read the complete existing file before updating it."
-          );
-        }
+      if (existing) {
+        throw new Error(
+          "That file already exists. Use propose_file_patch instead."
+        );
       }
 
       task.changes.set(filePath, {
         path: filePath,
-        action: args.action,
+        action: "create",
         content: args.content,
         summary: args.summary,
-        expectedSha: existing?.sha || null
+        expectedSha: null
       });
 
-      task.actions.push(`Prepared ${args.action}: ${filePath}`);
+      task.actions.push(`Prepared new file ${filePath}.`);
 
       return {
         success: true,
-        message: "Change prepared for user approval. Not published."
+        path: filePath,
+        message: "New file prepared for review."
       };
     }
 
@@ -354,35 +528,47 @@ async function executeTool(name, args, context) {
 }
 
 // -----------------------------
-// CODECAT
+// CODECAT INSTRUCTIONS
 // -----------------------------
 
 const SYSTEM_PROMPT = `
-You are CodeCat, an AI software development agent.
+You are CodeCat, an autonomous AI software development assistant.
 
-Understand normal instructions and long prompts from other AI assistants.
+The user may paste long prompts originally written for Claude.
 
-Inspect the repository before editing.
+Understand the complete request and work through it.
 
-Use list_files to understand its structure.
-Read complete relevant files before updating them.
-Preserve existing features.
-Never replace the entire project unnecessarily.
+You have tools to inspect and edit GitHub repositories.
 
-Work through multi-step requests.
-Prepare multiple file changes when needed.
-Explain what you changed.
-Never claim to have tested something unless you actually did.
+IMPORTANT:
 
-Use propose_file_change for changes.
-The user must approve changes before publishing.
+1. Inspect the project before editing.
+2. Use list_files to understand the project structure.
+3. Use search_file to find relevant sections in large files.
+4. Use read_file when you need a quick overview.
+5. NEVER send an entire existing file through a tool call.
+6. NEVER rewrite a large JavaScript file unnecessarily.
+7. Use propose_file_patch for existing files.
+8. Use propose_new_file only for new files.
+9. Keep patches small and precise.
+10. Preserve all existing features.
+11. If a patch fails, inspect the file again.
+12. You can prepare multiple file changes.
+13. Explain what you changed.
+14. Do not claim tests were run unless they actually were.
+15. Never expose secrets.
 
-For mixed requests, work on the parts you can help with rather than
-rejecting the entire project.
+For large tasks, work in several small steps rather than trying to
+generate an entire project in one response.
+
+For requests containing mixed features, complete the parts you can
+help with rather than rejecting the entire project.
+
+Changes must be approved by the user before publishing.
 `;
 
 // -----------------------------
-// CHAT API
+// CHAT
 // -----------------------------
 
 app.post("/api/chat", async (req, res) => {
@@ -410,24 +596,21 @@ app.post("/api/chat", async (req, res) => {
       !message.trim() ||
       message.length > 12000
     ) {
-      throw new Error(
-        "Message is empty or too large. Please shorten it."
-      );
+      throw new Error("Message is empty or too large.");
     }
 
     const task = getTask(taskId, owner, repo);
 
-    // Keep conversation history small.
     const safeHistory = Array.isArray(history)
       ? history
           .filter(m =>
             ["user", "assistant"].includes(m.role) &&
             typeof m.content === "string"
           )
-          .slice(-4)
+          .slice(-2)
           .map(m => ({
             role: m.role,
-            content: m.content.slice(-1200)
+            content: m.content.slice(-650)
           }))
       : [];
 
@@ -446,7 +629,7 @@ app.post("/api/chat", async (req, res) => {
     let response;
     let iterations = 0;
 
-    while (iterations < 5) {
+    while (iterations < 4) {
       iterations++;
 
       response = await groq.chat.completions.create({
@@ -455,7 +638,7 @@ app.post("/api/chat", async (req, res) => {
         tools,
         tool_choice: "auto",
         parallel_tool_calls: false,
-        max_completion_tokens: 900,
+        max_completion_tokens: 1200,
         temperature: 0.2,
         reasoning_effort: "low"
       });
@@ -488,7 +671,7 @@ app.post("/api/chat", async (req, res) => {
 
         } catch (error) {
           result = {
-            error: error.message
+            error: error.message || "Tool execution failed."
           };
         }
 
@@ -503,28 +686,41 @@ app.post("/api/chat", async (req, res) => {
 
     const finalMessage = response?.choices?.[0]?.message;
 
+    const changes = Array.from(task.changes.values()).map(change => ({
+      path: change.path,
+      action: change.action,
+      summary: change.summary
+    }));
+
     res.json({
       success: true,
       reply: finalMessage?.content ||
-        "I've reached my current action limit. Send another message to continue.",
+        (changes.length
+          ? "I've prepared changes for review. I can continue with the remaining work in your next message."
+          : "I've finished this pass. Send another instruction to continue."),
       taskId,
       actions: task.actions,
-      changes: Array.from(task.changes.values())
+      changes
     });
 
   } catch (error) {
     console.error("CodeCat error:", error);
 
-    const detail = error.message || "Unknown error";
+    const detail = error.message || "Unknown error.";
 
     const rateLimited =
-      /rate_limit_exceeded|tokens per minute|request too large/i.test(detail);
+      /rate_limit_exceeded|tokens per minute|request too large|TPM/i.test(detail);
+
+    const malformedToolCall =
+      /Failed to parse tool call arguments|Tool call validation failed/i.test(detail);
 
     res.status(rateLimited ? 429 : error.status || 500).json({
       success: false,
       error: rateLimited
-        ? "Groq's current token limit was reached. CodeCat has reduced its request size. Please try again."
-        : detail
+        ? "Groq's token limit was reached. CodeCat uses smaller edits now, but this request still needs a smaller step."
+        : malformedToolCall
+          ? "Groq returned an incomplete edit instruction. CodeCat now uses small patches instead of entire files. Please retry."
+          : detail
     });
   }
 });
@@ -557,7 +753,7 @@ app.get("/api/repos", async (req, res) => {
 });
 
 // -----------------------------
-// APPLY APPROVED CHANGES
+// APPROVE AND PUBLISH
 // -----------------------------
 
 app.post("/api/apply", async (req, res) => {
@@ -569,14 +765,14 @@ app.post("/api/apply", async (req, res) => {
     const key = taskKey(taskId, owner, repo);
     const task = pendingTasks.get(key);
 
-    if (!task || task.changes.size === 0) {
+    if (!task || !task.changes.size) {
       throw new Error("No pending changes found.");
     }
 
     const repository = await getRepository(owner, repo);
     const defaultBranch = repository.default_branch;
 
-    // Check original files have not changed.
+    // Verify original files have not changed.
 
     for (const change of task.changes.values()) {
       let current = null;
@@ -592,15 +788,18 @@ app.post("/api/apply", async (req, res) => {
         if (error.status !== 404) throw error;
       }
 
-      if (change.expectedSha && current?.sha !== change.expectedSha) {
+      if (
+        change.expectedSha &&
+        current?.sha !== change.expectedSha
+      ) {
         throw new Error(
-          `${change.path} changed on GitHub. Inspect it again.`
+          `${change.path} changed on GitHub. Ask CodeCat to inspect it again.`
         );
       }
 
       if (!change.expectedSha && current) {
         throw new Error(
-          `${change.path} already exists. Inspect it again.`
+          `${change.path} already exists. Ask CodeCat to inspect it again.`
         );
       }
     }
@@ -667,7 +866,7 @@ app.post("/api/apply", async (req, res) => {
       {
         method: "POST",
         body: JSON.stringify({
-          message: "CodeCat: approved changes",
+          message: "CodeCat: approved project changes",
           tree: tree.sha,
           parents: [baseSha]
         })
